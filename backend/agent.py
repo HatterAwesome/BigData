@@ -1,480 +1,250 @@
-
 import json
 import os
 import re
+from pathlib import Path
+from dotenv import load_dotenv
+from openai import OpenAI
 
-from intent_handler import extract_preferences, identify_intent
-from response_generator import generate_response
+ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
+load_dotenv(dotenv_path=ENV_PATH, override=True)
+
+MAX_PROMPT_CHARS = 32000
+MAX_USER_INPUT_CHARS = 500
+
+TYPO_MAP = {
+    "choclate": "chocolate",
+    "cholate": "chocolate",
+    "mocah": "mocha",
+    "espreso": "espresso",
+    "capuccino": "cappuccino",
+    "cappucino": "cappuccino",
+    "latte": "latte",
+}
+
+STOP_WORDS = {
+    "i", "want", "please", "the", "a", "an", "and", "or", "for", "to",
+    "in", "of", "with", "me", "some", "get", "looking", "coffee", "shop",
+    "find", "place", "good", "what", "about", "hey", "hi", "hello", "show"
+}
 
 
-# Load all restaurant JSON files from the JSON folder
+def get_client():
+    api_key = os.getenv("OPENAI_API_KEY", "").strip()
+    if not api_key:
+        return None
+    return OpenAI(api_key=api_key)
+
+
+def validate_query(user_input: str) -> tuple[bool, str]:
+    """Validates raw user chat input before sending to the backend/LLM."""
+    if not isinstance(user_input, str):
+        return False, "Please enter a text question about DeLand coffee shops."
+
+    cleaned = user_input.strip()
+    if not cleaned:
+        return False, "Please type a message or pick one of the quick prompts first."
+
+    if len(cleaned) > MAX_USER_INPUT_CHARS:
+        return (
+            False,
+            f"Keep your message under {MAX_USER_INPUT_CHARS} characters so we stay fast and within token limits."
+        )
+
+    return True, cleaned
+
+
+def normalize_text_and_keywords(text: str) -> tuple[str, list[str]]:
+    """Normalizes common typos and extracts search keywords."""
+    lowered = (text or "").lower()
+    for typo, fix in TYPO_MAP.items():
+        lowered = re.sub(rf"\b{re.escape(typo)}\b", fix, lowered)
+
+    words = re.findall(r"[a-zA-Z0-9]+", lowered)
+    keywords = []
+    for w in words:
+        if len(w) >= 3 and w not in STOP_WORDS and w not in keywords:
+            keywords.append(w)
+
+    return lowered, keywords
+
+
 def load_coffee_data():
-
-    json_folder = os.path.join(
-        os.path.dirname(os.path.abspath(__file__)),
-        "JSON"
-    )
-
-    coffee_shops = {}
-
-    if not os.path.exists(json_folder):
-        print("JSON folder not found:", json_folder)
-        return coffee_shops
-
-    for filename in os.listdir(json_folder):
-
-        if filename.lower().endswith(".json"):
-
-            file_path = os.path.join(json_folder, filename)
-
-            try:
-                with open(file_path, "r", encoding="utf-8") as file:
-                    data = json.load(file)
-
-                shop_name = os.path.splitext(filename)[0].lower()
-                coffee_shops[shop_name] = data
-
-                print("Loaded:", filename)
-
-            except (json.JSONDecodeError, OSError) as error:
-                print(f"Error loading {filename}: {error}")
-
-    return coffee_shops
-
-
-# Get the restaurant's location information
-def get_restaurant_location(shop_data):
-
-    if not isinstance(shop_data, dict):
-        return ""
-
-    locations = []
-
-    # Standard location format
-    location = shop_data.get("location", {})
-
-    if isinstance(location, dict):
-
-        locations.append(
-            str(location.get("city", "")) + " " +
-            str(location.get("state", ""))
-        )
-
-    # Top-level locations format
-    top_locations = shop_data.get("locations", [])
-
-    if isinstance(top_locations, dict):
-
-        locations.append(
-            str(top_locations.get("city", "")) + " " +
-            str(top_locations.get("state", ""))
-        )
-
-    elif isinstance(top_locations, list):
-
-        for place in top_locations:
-
-            if isinstance(place, dict):
-
-                locations.append(
-                    str(place.get("name", "")) + " " +
-                    str(place.get("address", ""))
-                )
-
-    # Boston Coffee nested locations format
-    restaurant_info = shop_data.get("restaurant_info", {})
-
-    if isinstance(restaurant_info, dict):
-
-        boston_locations = restaurant_info.get("locations", [])
-
-        if isinstance(boston_locations, list):
-
-            for place in boston_locations:
-
-                if isinstance(place, dict):
-
-                    locations.append(
-                        str(place.get("name", "")) + " " +
-                        str(place.get("address", ""))
-                    )
-
-    return " ".join(locations).lower()
-
-
-# Filter restaurants by location
-def filter_restaurants_by_location(shops, location):
-
-    if not location:
-        return shops
-
-    matching_shops = {}
-    requested_location = location.lower().strip()
-
-    for shop_name, shop_data in shops.items():
-
-        restaurant_location = get_restaurant_location(shop_data)
-
-        if requested_location in restaurant_location:
-            matching_shops[shop_name] = shop_data
-
-    return matching_shops
-
-
-# Extract menu items from different JSON structures
-def get_menu_items(data, category_path=None, inherited_prices=None):
-
-    if category_path is None:
-        category_path = []
-
-    if inherited_prices is None:
-        inherited_prices = []
-
-    items = []
-
-    if isinstance(data, list):
-
-        for entry in data:
-
-            items.extend(
-                get_menu_items(
-                    entry,
-                    category_path,
-                    inherited_prices
-                )
-            )
-
-    elif isinstance(data, dict):
-
-        name = data.get("name")
-
-        # Price fields used by the restaurant JSON files
-        price_keys = [
-            "price",
-            "price_usd",
-            "price_each",
-            "prices",
-            "price_range_usd",
-            "available_as",
-            "flavors"
-        ]
-
-        is_menu_item = (
-            isinstance(name, str)
-            and any(key in data for key in price_keys)
-            and "items" not in data
-            and "subcategories" not in data
-        )
-
-        if is_menu_item:
-
-            item = data.copy()
-            item["_category"] = " > ".join(category_path)
-            item["_prices"] = inherited_prices.copy()
-
-            items.append(item)
-
-        else:
-
-            new_path = category_path.copy()
-
-            if name:
-                new_path.append(name)
-
-            # Search all supported menu containers
-            menu_keys = [
-                "categories",
-                "subcategories",
-                "items",
-                "sections",
-                "menu"
-            ]
-
-            for key in menu_keys:
-
-                if key in data:
-
-                    items.extend(
-                        get_menu_items(
-                            data[key],
-                            new_path,
-                            inherited_prices
-                        )
-                    )
-
-    return items
-
-
-# Get prices from menu items
-def get_item_prices(item):
-
-    prices = []
-
-    # Standard price fields
-    for key in ["price", "price_usd", "price_each"]:
-
-        value = item.get(key)
-
-        if isinstance(value, (int, float)):
-            prices.append(float(value))
-
-    # Handle different price formats
-    price_data = item.get("prices", [])
-
-    if isinstance(price_data, (int, float)):
-        prices.append(float(price_data))
-
-    elif isinstance(price_data, dict):
-
-        for value in price_data.values():
-
-            if isinstance(value, (int, float)):
-                prices.append(float(value))
-
-            elif isinstance(value, dict):
-
-                for nested_value in value.values():
-
-                    if isinstance(nested_value, (int, float)):
-                        prices.append(float(nested_value))
-
-    elif isinstance(price_data, list):
-
-        for entry in price_data:
-
-            if isinstance(entry, (int, float)):
-                prices.append(float(entry))
-
-            elif isinstance(entry, dict):
-
-                for value in entry.values():
-
-                    if isinstance(value, (int, float)):
-                        prices.append(float(value))
-
-    # Handle price ranges
-    price_range = item.get("price_range_usd", {})
-
-    if isinstance(price_range, dict):
-
-        for value in price_range.values():
-
-            if isinstance(value, (int, float)):
-                prices.append(float(value))
-
-    # Remove duplicate prices
-    return sorted(set(prices))
-
-
-# Get restaurant display name
-def get_restaurant_name(shop_name, shop_data):
-
-    if isinstance(shop_data, dict):
-
-        restaurant = shop_data.get("restaurant")
-
-        if restaurant:
-            return restaurant
-
-        menu = shop_data.get("menu", {})
-
-        if isinstance(menu, dict):
-
-            title = menu.get("title", "")
-
-            if title:
-                return title.replace("Menu - ", "").strip()
-
-    return shop_name.replace("_", " ").replace("-", " ").title()
-
-
-# Search and recommend menu items
-def search_and_recommend(user_query, location=None):
-
-    shops = load_coffee_data()
-
-    if not shops:
-        return "Sorry, I couldn't find any restaurant databases."
-
-    # Extract a location if one was not provided
-    if not location:
-        from intent_handler import extract_location
-        location = extract_location(user_query)
-
-    # Filter restaurants by requested location
-    if location:
-
-        shops = filter_restaurants_by_location(
-            shops,
-            location
-        )
-
-        if not shops:
-
-            return (
-                f"Sorry, I couldn't find any restaurants "
-                f"in {location}. Please try another location."
-            )
-
-    # Extract customer preferences
-    preferences = extract_preferences(user_query)
-
-    query = user_query.lower()
-
-    # Remove punctuation
-    query_words = re.findall(r"[a-z0-9]+", query)
-
-    ignored_words = {
-        "where", "can", "i", "get", "find", "buy",
-        "order", "some", "a", "an", "the", "please",
-        "recommend", "recommendation", "would", "like",
-        "want", "me", "is", "there", "any", "for",
-        "near", "in", "at", "do", "you", "have",
-        "coffee", "shop", "shops", "restaurant",
-        "restaurants", "under", "below", "less",
-        "than", "up", "to", "dollar"
-    }
-
-    search_words = [
-        word for word in query_words
-        if word not in ignored_words and len(word) > 1
+    """Loads all shop JSON files from backend/JSON/."""
+    data = {}
+    base_dir = Path(__file__).resolve().parent.parent
+    paths_to_try = [
+        base_dir / "backend" / "JSON",
+        base_dir / "JSON",
+        Path("backend/JSON"),
+        Path("../backend/JSON"),
+        Path("JSON"),
     ]
 
-    all_items = []
+    target_dir = next((p for p in paths_to_try if p.exists() and p.is_dir()), None)
+    if not target_dir:
+        return {}
 
-    # Search every restaurant that matches the location
-    for shop_name, shop_data in shops.items():
+    for filepath in sorted(target_dir.glob("*.json")):
+        shop_key = filepath.stem.lower()
+        try:
+            with filepath.open("r", encoding="utf-8") as f:
+                data[shop_key] = json.load(f)
+        except Exception as e:
+            data[shop_key] = {"_load_error": str(e)}
 
-        restaurant_name = get_restaurant_name(
-            shop_name,
-            shop_data
-        )
-
-        menu_items = get_menu_items(shop_data)
-
-        for item in menu_items:
-
-            item["_shop"] = restaurant_name
-
-            searchable_text = " ".join([
-                str(item.get("name", "")),
-                str(item.get("description", "")),
-                str(item.get("_category", "")),
-                str(item.get("flavors", ""))
-            ]).lower()
-
-            searchable_text = searchable_text.replace("-", " ")
-
-            score = 0
-
-            # Match individual search words
-            for word in search_words:
-
-                if word in searchable_text:
-                    score += 2
-
-            # Give extra points for an exact menu item match
-            item_name = str(item.get("name", "")).lower()
-
-            if item_name and item_name in query:
-                score += 8
-
-            # Give extra points when all search words match the item name
-            if search_words:
-
-                matched_name_words = sum(
-                    1 for word in search_words
-                    if word in item_name
-                )
-
-                if matched_name_words == len(search_words):
-                    score += 5
-
-            # Apply maximum price preference
-            prices = get_item_prices(item)
-            max_price = preferences.get("max_price")
-
-            if max_price is not None:
-
-                if not prices or min(prices) > max_price:
-                    continue
-
-            # Apply flavor preferences
-            for flavor in preferences.get("flavors", []):
-
-                if flavor.lower() in searchable_text:
-                    score += 3
-
-            item["_score"] = score
-
-            # Keep items that match the search
-            if score > 0:
-                all_items.append(item)
-
-    # Sort by relevance
-    all_items.sort(
-        key=lambda item: item["_score"],
-        reverse=True
-    )
-
-    if not all_items:
-
-        return (
-            "I couldn't find a matching menu item"
-            + (f" in {location}." if location else ".")
-            + " Try searching for a different drink or food item."
-        )
-
-    # Select the best item from each restaurant first
-    recommendations = []
-    selected_restaurants = set()
-
-    for item in all_items:
-
-        restaurant = item["_shop"]
-
-        if restaurant not in selected_restaurants:
-
-            recommendations.append(item)
-            selected_restaurants.add(restaurant)
-
-        if len(recommendations) == 4:
-            break
-
-    # Send recommendations to the response generator
-    return generate_response(
-        user_query,
-        recommendations
-    )
+    return data
 
 
-# Test all four JSON files
-if __name__ == "__main__":
+def get_dataset_status() -> dict:
+    """Returns loaded shop keys and any JSON file errors for UI validation."""
+    shops = load_coffee_data()
+    loaded = []
+    errors = {}
+    for key, val in shops.items():
+        if isinstance(val, dict) and "_load_error" in val:
+            errors[key] = val["_load_error"]
+        else:
+            loaded.append(key)
+    return {
+        "loaded_shops": loaded,
+        "count": len(loaded),
+        "errors": errors,
+    }
+
+
+def _extract_relevant_snippets(obj, keywords, max_matches=12):
+    """Finds dict/list entries mentioning any query keyword so prompts stay small."""
+    matches = []
+
+    def walk(node, path=""):
+        if len(matches) >= max_matches:
+            return
+        if isinstance(node, dict):
+            if "_load_error" in node:
+                return
+            text = json.dumps(node, ensure_ascii=False).lower()
+            if any(kw in text for kw in keywords) and len(text) < 1800:
+                matches.append({"path": path, "data": node})
+                return
+            for k, v in node.items():
+                walk(v, f"{path}.{k}" if path else str(k))
+        elif isinstance(node, list):
+            for idx, item in enumerate(node):
+                walk(item, f"{path}[{idx}]")
+
+    walk(obj)
+    return matches
+
+
+def _build_focused_context(shops: dict, latest_user_msg: str) -> str:
+    """Builds a compact, token-light context from the 4 shop JSON files."""
+    clean_shops = {
+        k: v for k, v in shops.items()
+        if not (isinstance(v, dict) and "_load_error" in v)
+    }
+    full_compact = json.dumps(clean_shops, separators=(",", ":"), ensure_ascii=False)
+    if len(full_compact) <= MAX_PROMPT_CHARS:
+        return full_compact
+
+    _, keywords = normalize_text_and_keywords(latest_user_msg)
+
+    focused = {}
+    for shop_name, shop_data in clean_shops.items():
+        shop_info = {}
+        if isinstance(shop_data, dict):
+            for k, v in shop_data.items():
+                if not isinstance(v, (dict, list)):
+                    shop_info[k] = v
+        snippets = _extract_relevant_snippets(shop_data, keywords) if keywords else []
+        focused[shop_name] = {
+            "info": shop_info,
+            "matching_items": snippets,
+        }
+
+    result = json.dumps(focused, separators=(",", ":"), ensure_ascii=False)
+    return result[:MAX_PROMPT_CHARS]
+
+
+def _sanitize_history(chat_history: list) -> list[dict]:
+    """Filters and validates conversation turns to prevent malformed roles/content."""
+    if not isinstance(chat_history, list):
+        return []
+    valid = []
+    for item in chat_history[-6:]:
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role")
+        content = item.get("content")
+        if role in ("user", "assistant") and isinstance(content, str) and content.strip():
+            valid.append({"role": role, "content": content.strip()[:MAX_USER_INPUT_CHARS]})
+    return valid
+
+
+def ask_coffee_ai(chat_history: list) -> str:
+    """Sends a focused JSON slice and validated recent history to OpenAI."""
+    client = get_client()
+    if client is None:
+        return "Missing `OPENAI_API_KEY` in `.env`."
 
     shops = load_coffee_data()
+    status = get_dataset_status()
+    if status["count"] == 0:
+        return "No valid coffee shop JSON files found in `backend/JSON/`."
 
-    print("\nJSON FILES LOADED:")
+    clean_history = _sanitize_history(chat_history)
+    latest_user = ""
+    for m in reversed(clean_history):
+        if m["role"] == "user":
+            latest_user = m["content"]
+            break
 
-    for shop_name in shops:
-        print("-", shop_name)
+    is_valid, validation_msg = validate_query(latest_user)
+    if not is_valid:
+        return validation_msg
 
-    print("\nMENU ITEM COUNTS:")
+    normalized_user, keywords = normalize_text_and_keywords(validation_msg)
+    context_json = _build_focused_context(shops, normalized_user)
 
-    for shop_name, shop_data in shops.items():
+    system_prompt = f"""
+You are a friendly AI coffee recommendation guide for DeLand, FL.
+Compare and recommend options from Starbucks, Boston Coffeehouse, Trilogy Coffee, and Dunkin' using ONLY the JSON context below.
+If a drink, price, or detail isn't in the context, say clearly that it isn't listed in the dataset.
+Keep answers concise, helpful, and end with at most 1 brief follow-up question when helpful.
+Normalized keywords detected: {keywords}
 
-        menu_items = get_menu_items(shop_data)
+JSON Context:
+{context_json}
+""".strip()
 
-        print(
-            shop_name,
-            ":",
-            len(menu_items),
-            "menu items"
-        )
+    messages = [{"role": "system", "content": system_prompt}] + clean_history
 
-    print("\nTEST RECOMMENDATION:")
+    last_err = None
+    for model_name in ("gpt-4.1-mini", "gpt-4o-mini", "gpt-6-luna"):
+        try:
+            response = client.chat.completions.create(
+                model=model_name,
+                messages=messages,
+            )
+            content = ""
+            if response and getattr(response, "choices", None):
+                msg = response.choices[0].message
+                content = (getattr(msg, "content", None) or "").strip()
+            if content:
+                return content
+        except Exception as e:
+            last_err = e
 
-    print(
-        search_and_recommend(
-            "Recommend a mocha"
-        )
-    )
+    return f"OpenAI API error: {str(last_err) if last_err else 'Empty model response.'}"
+
+
+def search_and_recommend(*args, **kwargs):
+    """Compatibility wrapper for modules expecting `search_and_recommend`."""
+    if args and isinstance(args[0], list):
+        return ask_coffee_ai(args[0])
+    if "chat_history" in kwargs and isinstance(kwargs["chat_history"], list):
+        return ask_coffee_ai(kwargs["chat_history"])
+    if args and isinstance(args[0], str):
+        return ask_coffee_ai([{"role": "user", "content": args[0]}])
+    if "query" in kwargs and isinstance(kwargs["query"], str):
+        return ask_coffee_ai([{"role": "user", "content": kwargs["query"]}])
+    return ask_coffee_ai([])
