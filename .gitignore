@@ -1,3 +1,27 @@
+# Python
 __pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Environment variables and credentials
 .env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Local application data
 saved_chats.json
+*.log
+
+# Operating system files
+.DS_Store
+Thumbs.db
+
+# IDE configuration
+.vscode/
+.idea/
