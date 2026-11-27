@@ -1,9 +1,14 @@
+import json
 import sys
+import uuid
+from datetime import datetime
 from pathlib import Path
 import streamlit as st
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 BACKEND_DIR = ROOT_DIR / "backend"
+SAVED_CHATS_FILE = ROOT_DIR / "saved_chats.json"
+
 for p in (str(ROOT_DIR), str(BACKEND_DIR)):
     if p not in sys.path:
         sys.path.insert(0, p)
@@ -30,7 +35,6 @@ SAMPLE_PROMPTS = [
 
 
 def _extract_reply_text(raw_result) -> str:
-    """Normalizes str, dict, or tuple return values from get_chatbot_response."""
     if isinstance(raw_result, str):
         return raw_result.strip()
     if isinstance(raw_result, tuple) and raw_result:
@@ -43,8 +47,92 @@ def _extract_reply_text(raw_result) -> str:
     return ""
 
 
-if "messages" not in st.session_state:
+def load_saved_chats() -> dict:
+    if not SAVED_CHATS_FILE.exists():
+        return {}
+    try:
+        data = json.loads(SAVED_CHATS_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def persist_saved_chats(chats: dict) -> None:
+    try:
+        SAVED_CHATS_FILE.write_text(
+            json.dumps(chats, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+    except Exception:
+        pass
+
+
+def create_new_chat() -> str:
+    chat_id = str(uuid.uuid4())[:8]
+    st.session_state.active_chat_id = chat_id
     st.session_state.messages = [{"role": "assistant", "content": WELCOME_MESSAGE}]
+    return chat_id
+
+
+def save_current_chat() -> None:
+    messages = st.session_state.get("messages", [])
+    user_msgs = [m["content"] for m in messages if m.get("role") == "user" and m.get("content")]
+    if not user_msgs:
+        return
+
+    first_prompt = user_msgs[0].strip()
+    title = first_prompt[:34] + ("..." if len(first_prompt) > 34 else "")
+    chat_id = st.session_state.active_chat_id
+
+    st.session_state.saved_chats[chat_id] = {
+        "id": chat_id,
+        "title": title,
+        "updated_at": datetime.now().strftime("%b %d, %I:%M %p"),
+        "messages": messages,
+    }
+    persist_saved_chats(st.session_state.saved_chats)
+
+
+if "saved_chats" not in st.session_state:
+    st.session_state.saved_chats = load_saved_chats()
+
+if "active_chat_id" not in st.session_state or "messages" not in st.session_state:
+    create_new_chat()
+
+with st.sidebar:
+    st.header("💬 All Saved Chats")
+    if st.button("➕ New Chat", use_container_width=True, type="primary"):
+        create_new_chat()
+        st.rerun()
+
+    st.divider()
+
+    saved_list = list(reversed(list(st.session_state.saved_chats.values())))
+    if not saved_list:
+        st.caption("No saved chats yet. Ask a coffee question to start saving threads automatically!")
+    else:
+        for chat in saved_list:
+            cid = chat["id"]
+            is_active = cid == st.session_state.active_chat_id
+            col_open, col_del = st.columns([5, 1])
+
+            label = f"🟢 {chat['title']}" if is_active else chat["title"]
+            if col_open.button(
+                label,
+                key=f"load_chat_{cid}",
+                help=f"Last updated: {chat.get('updated_at', '')}",
+                use_container_width=True,
+            ):
+                st.session_state.active_chat_id = cid
+                st.session_state.messages = list(chat["messages"])
+                st.rerun()
+
+            if col_del.button("🗑️", key=f"del_chat_{cid}", help="Delete this chat"):
+                st.session_state.saved_chats.pop(cid, None)
+                persist_saved_chats(st.session_state.saved_chats)
+                if is_active:
+                    create_new_chat()
+                st.rerun()
 
 st.title("☕ DeLand Coffee AI Recommendation Engine")
 st.caption("Your intelligent guide to finding the perfect cafe in DeLand, FL.")
@@ -106,3 +194,4 @@ if user_prompt is not None:
 
             st.markdown(safe_reply)
             st.session_state.messages.append({"role": "assistant", "content": safe_reply})
+            save_current_chat()

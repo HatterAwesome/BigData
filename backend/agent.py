@@ -208,7 +208,7 @@ def ask_coffee_ai(chat_history: list) -> str:
     system_prompt = f"""
 You are a friendly AI coffee recommendation guide for DeLand, FL.
 Compare and recommend options from Starbucks, Boston Coffeehouse, Trilogy Coffee, and Dunkin' using ONLY the JSON context below.
-If a drink, price, or detail isn't in the context, say clearly that it isn't listed in the dataset.
+If a user asks about another city (such as Orlando) or exact prices not present in the JSON, briefly note in one sentence that the dataset only covers DeLand records and does not separate locations or list every item price—then still recommend the closest matching drinks/shops from the available JSON data.
 Keep answers concise, helpful, and end with at most 1 brief follow-up question when helpful.
 Normalized keywords detected: {keywords}
 
