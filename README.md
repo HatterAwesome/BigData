@@ -309,20 +309,12 @@ http://localhost:8501
 - [Dataset Documentation](docs/DATASETS.md)
 - [Testing and Validation](docs/TESTING.md)
 
-## Academic Purpose
 
-Developed as a Big Data course project at Stetson University.
-
-This project demonstrates the practical integration of
-structured data, information retrieval, artificial intelligence,
-Python development, and interactive web applications.
-
-## Author
+## Authors
 
 **Luke Alley**
 Kelly Cameron
 
-Computer Information Systems  
 Stetson University
 
 ## Project Status
