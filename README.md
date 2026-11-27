@@ -320,6 +320,7 @@ Python development, and interactive web applications.
 ## Author
 
 **Luke Alley**
+Kelly Cameron
 
 Computer Information Systems  
 Stetson University
