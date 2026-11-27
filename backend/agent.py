@@ -8,7 +8,7 @@ from openai import OpenAI
 ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
 load_dotenv(dotenv_path=ENV_PATH, override=True)
 
-MAX_PROMPT_CHARS = 32000
+MAX_PROMPT_CHARS = 6000
 MAX_USER_INPUT_CHARS = 500
 
 TYPO_MAP = {
@@ -32,7 +32,7 @@ def get_client():
     api_key = os.getenv("OPENAI_API_KEY", "").strip()
     if not api_key:
         return None
-    return OpenAI(api_key=api_key)
+    return OpenAI(api_key=api_key, max_retries=0, timeout=20.0)
 
 
 def validate_query(user_input: str) -> tuple[bool, str]:
@@ -112,28 +112,121 @@ def get_dataset_status() -> dict:
     }
 
 
-def _extract_relevant_snippets(obj, keywords, max_matches=12):
-    """Finds dict/list entries mentioning any query keyword so prompts stay small."""
+
+def _extract_relevant_snippets(obj, keywords, max_matches=4):
+    """Recursively rank menu records by query relevance."""
+
     matches = []
+    seen = set()
+
+    keywords = [
+        kw.lower() for kw in keywords
+        if kw.lower() not in {
+            "deland", "can", "could", "would",
+            "where", "best", "which", "option",
+            "options", "something", "drink", "drinks"
+        }
+    ]
+
+    ignored = {
+        "corrections_log", "data_notes",
+        "source_file", "_load_error"
+    }
 
     def walk(node, path=""):
-        if len(matches) >= max_matches:
-            return
         if isinstance(node, dict):
-            if "_load_error" in node:
-                return
-            text = json.dumps(node, ensure_ascii=False).lower()
-            if any(kw in text for kw in keywords) and len(text) < 1800:
-                matches.append({"path": path, "data": node})
-                return
-            for k, v in node.items():
-                walk(v, f"{path}.{k}" if path else str(k))
+
+            name = str(
+                node.get("name")
+                or node.get("item_name")
+                or node.get("title")
+                or ""
+            )
+
+            name_lower = name.lower()
+
+            is_container = any(
+                key in node
+                for key in ("items", "subcategories", "sections", "categories")
+            )
+
+            if name and not is_container:
+
+                record = {
+                    key: value
+                    for key, value in node.items()
+                    if key not in ignored
+                }
+
+                raw = json.dumps(
+                    record, ensure_ascii=False
+                ).lower()
+
+                name_hits = sum(
+                    bool(re.search(
+                        r"\b" + re.escape(kw) + r"\b",
+                        name_lower
+                    ))
+                    for kw in keywords
+                )
+
+                data_hits = sum(
+                    kw in raw for kw in keywords
+                )
+
+                path_hits = sum(
+                    kw in path.lower()
+                    for kw in keywords
+                )
+
+                score = (
+                    name_hits * 20
+                    + data_hits * 3
+                    + path_hits
+                )
+
+                if keywords and name_hits == len(keywords):
+                    score += 50
+
+                if score > 0 or not keywords:
+
+                    signature = json.dumps(
+                        record,
+                        sort_keys=True,
+                        ensure_ascii=False
+                    )
+
+                    if signature not in seen:
+                        seen.add(signature)
+
+                        matches.append({
+                            "score": score,
+                            "path": path,
+                            "data": record
+                        })
+
+            for key, value in node.items():
+                if key not in ignored:
+                    walk(value, f"{path}.{key}")
+
         elif isinstance(node, list):
-            for idx, item in enumerate(node):
-                walk(item, f"{path}[{idx}]")
+            for i, item in enumerate(node):
+                walk(item, f"{path}[{i}]")
 
     walk(obj)
-    return matches
+
+    matches.sort(
+        key=lambda item: item["score"],
+        reverse=True
+    )
+
+    return [
+        {
+            "path": item["path"],
+            "data": item["data"]
+        }
+        for item in matches[:max_matches]
+    ]
 
 
 def _build_focused_context(shops: dict, latest_user_msg: str) -> str:
@@ -162,7 +255,16 @@ def _build_focused_context(shops: dict, latest_user_msg: str) -> str:
         }
 
     result = json.dumps(focused, separators=(",", ":"), ensure_ascii=False)
-    return result[:MAX_PROMPT_CHARS]
+    while len(result) > MAX_PROMPT_CHARS:
+        candidates = [
+            v["matching_items"] for v in focused.values()
+            if v["matching_items"]
+        ]
+        if not candidates:
+            return json.dumps({"shops": list(focused)})
+        max(candidates, key=lambda x: len(json.dumps(x))).pop()
+        result = json.dumps(focused, separators=(",", ":"), ensure_ascii=False)
+    return result
 
 
 def _sanitize_history(chat_history: list) -> list[dict]:
@@ -170,7 +272,7 @@ def _sanitize_history(chat_history: list) -> list[dict]:
     if not isinstance(chat_history, list):
         return []
     valid = []
-    for item in chat_history[-6:]:
+    for item in chat_history[-4:]:
         if not isinstance(item, dict):
             continue
         role = item.get("role")
@@ -203,12 +305,20 @@ def ask_coffee_ai(chat_history: list) -> str:
         return validation_msg
 
     normalized_user, keywords = normalize_text_and_keywords(validation_msg)
-    context_json = _build_focused_context(shops, normalized_user)
+    search_text = " ".join(
+        m["content"] for m in clean_history
+        if m["role"] == "user"
+    )
+    context_json = _build_focused_context(shops, search_text)
 
     system_prompt = f"""
 You are a friendly AI coffee recommendation guide for DeLand, FL.
 Compare and recommend options from Starbucks, Boston Coffeehouse, Trilogy Coffee, and Dunkin' using ONLY the JSON context below.
 If a user asks about another city (such as Orlando) or exact prices not present in the JSON, briefly note in one sentence that the dataset only covers DeLand records and does not separate locations or list every item price—then still recommend the closest matching drinks/shops from the available JSON data.
+Never assume a drink exists at a shop.
+Never invent prices, ingredients, or availability.
+Distinguish confirmed dataset records from missing information.
+Prioritize items matching all requested drink characteristics.
 Keep answers concise, helpful, and end with at most 1 brief follow-up question when helpful.
 Normalized keywords detected: {keywords}
 
@@ -218,23 +328,71 @@ JSON Context:
 
     messages = [{"role": "system", "content": system_prompt}] + clean_history
 
-    last_err = None
-    for model_name in ("gpt-4.1-mini", "gpt-4o-mini", "gpt-6-luna"):
-        try:
-            response = client.chat.completions.create(
-                model=model_name,
-                messages=messages,
-            )
-            content = ""
-            if response and getattr(response, "choices", None):
-                msg = response.choices[0].message
-                content = (getattr(msg, "content", None) or "").strip()
-            if content:
-                return content
-        except Exception as e:
-            last_err = e
+    model_name = os.getenv("OPENAI_MODEL", "gpt-4.1-mini").strip()
 
-    return f"OpenAI API error: {str(last_err) if last_err else 'Empty model response.'}"
+    try:
+        response = client.chat.completions.create(
+            model=model_name,
+            messages=messages,
+            max_completion_tokens=350,
+        )
+
+        if response.usage:
+            print(
+                f"[OpenAI] Model: {model_name} | "
+                f"Tokens: {response.usage.total_tokens}"
+            )
+
+        content = (response.choices[0].message.content or "").strip()
+
+        if content:
+            return content
+
+        reason = "Empty AI response."
+
+    except Exception as e:
+        status = getattr(e, "status_code", None)
+        code = getattr(e, "code", None)
+        print(f"[OpenAI] Status: {status} | Code: {code}")
+        reason = f"API unavailable: {status or type(e).__name__}"
+
+    lines = [
+        "**Local dataset mode — AI temporarily unavailable.**",
+        reason,
+        "",
+    ]
+
+    _, search_keywords = normalize_text_and_keywords(search_text)
+
+    names = {
+        "starbucks": "Starbucks",
+        "dunkin": "Dunkin'",
+        "triology": "Trilogy Coffee",
+        "boston_coffee": "Boston Coffeehouse",
+    }
+
+    found = False
+
+    for key, data in shops.items():
+        matches = _extract_relevant_snippets(
+            data, search_keywords, max_matches=2
+        )
+
+        if matches:
+            found = True
+            lines.append("**" + names.get(key, key) + "**")
+
+            for match in matches:
+                lines.append("- " + json.dumps(
+                    match["data"], ensure_ascii=False
+                ))
+
+            lines.append("")
+
+    if not found:
+        lines.append("Try searching for mocha, latte, or iced coffee.")
+
+    return "\\n".join(lines)
 
 
 def search_and_recommend(*args, **kwargs):
