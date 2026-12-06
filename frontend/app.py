@@ -17,20 +17,21 @@ from chatbot import get_chatbot_response
 from agent import ask_coffee_ai, get_dataset_status, validate_query
 
 st.set_page_config(
-    page_title="DeLand Coffee AI Recommendation Engine",
+    page_title="DeLand Coffee Guide",
     page_icon="☕",
     layout="centered",
 )
 
 WELCOME_MESSAGE = (
-    "👋 Hey! I'm your DeLand coffee assistant. What kind of vibe, drink, "
-    "or seating are you looking for today?"
+    "👋 Welcome! Let's find your perfect coffee. Are you craving something sweet, "
+    "looking for a study spot, or trying something new?"
 )
 
 SAMPLE_PROMPTS = [
-    "Where can I get a good mocha?",
-    "I want hot chocolate under $6",
-    "Best spot for iced coffee or studying?",
+    "Where can I get an iced mocha?",
+    "Recommend a drink under $6",
+    "Where is a good place to study?",
+    "Compare local coffee shops",
 ]
 
 
@@ -100,7 +101,7 @@ if "active_chat_id" not in st.session_state or "messages" not in st.session_stat
     create_new_chat()
 
 with st.sidebar:
-    st.header("💬 All Saved Chats")
+    st.header("💬 Your conversations")
     if st.button("➕ New Chat", use_container_width=True, type="primary"):
         create_new_chat()
         st.rerun()
@@ -134,8 +135,52 @@ with st.sidebar:
                     create_new_chat()
                 st.rerun()
 
-st.title("☕ DeLand Coffee AI Recommendation Engine")
-st.caption("Your intelligent guide to finding the perfect cafe in DeLand, FL.")
+with st.sidebar:
+    st.divider()
+    st.subheader("Explore DeLand")
+
+    dataset_status = get_dataset_status()
+
+    dataset_files = list(
+        (BACKEND_DIR / "JSON").glob("*.json")
+    )
+
+    total_bytes = sum(
+        f.stat().st_size for f in dataset_files
+    )
+
+    col1, col2 = st.columns(2)
+
+    col1.metric("Datasets", dataset_status["count"])
+    col2.metric("Data", f"{total_bytes / 1000:.0f} KB")
+
+    shop_names = {
+        "starbucks": "Starbucks",
+        "dunkin": "Dunkin'",
+        "boston_coffee": "Boston Coffeehouse",
+        "triology": "Trilogy Kitchen"
+    }
+
+    with st.expander("Featured coffee shops"):
+        for key in dataset_status["loaded_shops"]:
+            st.write("✓ " + shop_names.get(key, key))
+
+    with st.expander("About this project"):
+        st.write(
+            "An AI-powered coffee recommendation system "
+            "using structured JSON datasets, ranked retrieval "
+            "and OpenAI."
+        )
+        st.caption("Big Data Project | Stetson University")
+        st.caption("Developed by Luke Alley")
+
+    st.markdown(
+        "[View GitHub Repository]"
+        "(https://github.com/HatterAwesome/BigData)"
+    )
+
+st.title("☕ DeLand Coffee Guide")
+st.caption("Discover your next favorite drink, cafe, or study spot.")
 
 status = get_dataset_status()
 if status["count"] == 0:
@@ -143,15 +188,15 @@ if status["count"] == 0:
 elif status["errors"]:
     st.warning(f"Loaded {status['count']} shops, but some files had errors: {list(status['errors'].keys())}")
 else:
-    st.success(f"Connected to {status['count']} DeLand coffee shop datasets.")
+    st.success(f"Explore {status['count']} local coffee shops.")
 
 _, top_col2 = st.columns([4, 1])
 with top_col2:
-    if st.button("Clear chat", use_container_width=True):
-        st.session_state.messages = [{"role": "assistant", "content": WELCOME_MESSAGE}]
+    if st.button("Start fresh", use_container_width=True):
+        create_new_chat()
         st.rerun()
 
-st.markdown("**Quick prompts:**")
+st.markdown("**Need some inspiration?**")
 q_cols = st.columns(len(SAMPLE_PROMPTS))
 queued_prompt = None
 for idx, prompt_text in enumerate(SAMPLE_PROMPTS):
@@ -162,7 +207,10 @@ for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
 
-typed_prompt = st.chat_input("Ask about drinks, prices, or DeLand cafes...")
+typed_prompt = st.chat_input(
+    "What are you craving today?",
+    max_chars=500
+)
 user_prompt = queued_prompt or typed_prompt
 
 if user_prompt is not None:
@@ -176,7 +224,7 @@ if user_prompt is not None:
             st.markdown(clean_prompt)
 
         with st.chat_message("assistant"):
-            with st.spinner("Checking DeLand coffee datasets..."):
+            with st.spinner("Finding your perfect coffee..."):
                 raw_reply = None
                 try:
                     raw_reply = get_chatbot_response(clean_prompt, st.session_state.messages)
