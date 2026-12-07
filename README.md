@@ -289,7 +289,8 @@ http://localhost:8501
 - AI-generated recommendations may still contain inaccuracies.
 - Live AI functionality requires an internet connection
   and active OpenAI API credits.
-
+- You can use a free API key just know it wont have all the access that the paid one does - limitations are there
+  
 ## Future Development
 
 - Vector embeddings and semantic search
@@ -313,7 +314,7 @@ http://localhost:8501
 ## Authors
 
 **Luke Alley**
-Kelly Cameron
+**Kelly Cameron**
 
 Stetson University
 
